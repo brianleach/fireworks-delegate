@@ -133,7 +133,7 @@ exit 0'
   [ "$status" -eq 0 ]
   local args
   args="$(git show fw/argcheck:claude-args.txt)"
-  [[ "$args" == *"--model accounts/fireworks/routers/kimi-k3-us"* ]]
+  [[ "$args" == *"--model auto[1m]"* ]]
   [[ "$args" == *"--permission-mode acceptEdits"* ]]
   [[ "$args" == *"--allowedTools Bash"* ]]
   [[ "$args" != *"--dangerously-skip-permissions"* ]]
@@ -220,7 +220,7 @@ all done"
   local safe_bin="${BATS_TEST_TMPDIR}/safe-bin"
   mkdir -p "$safe_bin"
   local tool tool_path
-  for tool in bash env git tr sed cat cut dirname basename mkdir perl grep tail mktemp rm cp awk; do
+  for tool in bash env git tr sed cat cut dirname basename mkdir rmdir sleep perl grep tail mktemp rm cp awk jq; do
     tool_path="$(command -v "$tool")"
     ln -sf "$tool_path" "$safe_bin/$tool"
   done

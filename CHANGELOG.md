@@ -8,6 +8,29 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Delegates run on the user's Fireworks Nexus account. The default model
+  is Nexus Auto (`auto[1m]`). A Nexus plan includes only the router, so
+  pinning another Fireworks ID with `--model` returns 403.
+  `fw-claude.sh` has `nexus claude on` write a throwaway settings file
+  (`--settings-path` and `--data-dir` in a temp dir), keeps only the base
+  URL and key helper, unregisters with `nexus claude off` on the same
+  paths under a lock, and passes the copy with `claude --settings`, so
+  Nexus is never switched on globally, `~/.nexus/config.json` is left as
+  found, and other Claude Code sessions are unaffected. The key comes
+  from the Nexus key store and never touches disk or argv.
+- `fw-claude.sh` forwards TERM, INT, HUP, and ALRM to claude, so a
+  delegate timeout stops the session instead of orphaning it.
+- `check-env.sh` checks for the nexus CLI, jq, a signed-in Nexus account,
+  and the key's expiry, and warns when Nexus looks switched on globally.
+  The direct curl endpoint check is gone: the smoke test covers it.
+
+### Removed
+
+- `FIREWORKS_API_KEY`, the `.env` file, and `scripts/load-env.sh`. The
+  Nexus key store is the only credential source. `FW_BASE_URL` still
+  works as an environment variable and is passed to Nexus as
+  `--base-url`.
+
 - Docs and preflight warnings refer to the Nexus CLI, Fireworks' new name
   for FireConnect. The default model is an `accounts/fireworks/routers/`
   ID, not a `firerouter/*` ID, so the November 10 retirement of

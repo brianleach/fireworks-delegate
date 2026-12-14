@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Delegate a task spec to an OSS model on Fireworks via a headless Claude
-# Code session (claude -p pointed at the Fireworks Anthropic compatibility
-# endpoint), in an isolated git worktree of the current repo. Run with
+# Delegate a task spec to Fireworks via a headless Claude Code session
+# (claude -p on the user's Nexus account, Nexus Auto by default), in an
+# isolated git worktree of the current repo. Run with
 # --help for usage.
 set -euo pipefail
 
-DEFAULT_MODEL="accounts/fireworks/routers/kimi-k3-us"
+DEFAULT_MODEL="auto[1m]"
 RUN_TIMEOUT_SECS="${FW_DELEGATE_TIMEOUT_SECS:-1800}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -13,12 +13,13 @@ usage() {
   cat <<'EOF'
 Usage: delegate.sh <task-spec.md> [--model <fireworks-model-id>] [--name <worktree-name>] [--pr]
 
-Delegate a task spec to an OSS model on Fireworks via a headless Claude
-Code session, in an isolated git worktree of the current repo.
+Delegate a task spec to Fireworks via a headless Claude Code session on
+your Nexus account, in an isolated git worktree of the current repo.
 
-The model is a Fireworks model ID such as
-accounts/fireworks/routers/kimi-k3-us (a legacy fireworks-ai/ prefix is
-accepted and stripped).
+The model defaults to auto[1m] (Nexus Auto). --model takes another
+model ID your Fireworks plan includes; a Nexus plan includes only the
+router, so other Fireworks IDs return 403 (a legacy fireworks-ai/ prefix
+is accepted and stripped).
 
 Behavior:
   - creates a worktree under .fw-worktrees/<name> on branch fw/<name>,
