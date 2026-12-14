@@ -1,27 +1,15 @@
 #!/usr/bin/env bash
 # Preflight check for the fireworks-delegate skill.
-# Verifies: claude CLI installed, Fireworks API key available, the
-# Fireworks Anthropic compatibility endpoint reachable, and a live smoke
-# test through claude -p against the default model. Exits nonzero with
-# fix instructions if anything is missing.
+# Verifies: claude, nexus, and jq installed, a signed-in Nexus account
+# with an unexpired key, and a live smoke test through claude -p against
+# the default model. Exits nonzero with fix instructions if anything is
+# missing.
 set -euo pipefail
 
-DEFAULT_MODEL="accounts/fireworks/routers/kimi-k3-us"
+DEFAULT_MODEL="auto[1m]"
 SMOKE_TIMEOUT_SECS="${FW_SMOKE_TIMEOUT_SECS:-120}"
+KEY_EXPIRY_WARN_SECS=$((2 * 24 * 3600))
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-
-# Load the gitignored .env from the skill repo root, tracking where the
-# key came from so the report can say so. Environment variables win.
-key_source="environment"
-if [ -z "${FIREWORKS_API_KEY:-}" ]; then
-  key_source=""
-fi
-# shellcheck source=/dev/null
-. "$SCRIPT_DIR/load-env.sh"
-if [ -z "$key_source" ] && [ -n "${FIREWORKS_API_KEY:-}" ]; then
-  key_source=".env file"
-fi
-FW_BASE_URL="${FW_BASE_URL:-https://api.fireworks.ai/inference}"
 
 failures=0
 
@@ -49,63 +37,61 @@ fail() {
   failures=$((failures + 1))
 }
 
-# 1. claude CLI installed
+# 1. Tools on PATH
 if command -v claude >/dev/null 2>&1; then
   pass "claude CLI found: $(command -v claude) ($(claude --version 2>/dev/null || echo 'version unknown'))"
 else
   fail "claude CLI not found on PATH" \
     "install Claude Code: npm install -g @anthropic-ai/claude-code   (or see https://code.claude.com/docs/en/setup)"
 fi
-
-# 2. Fireworks API key present
-if [ -n "${FIREWORKS_API_KEY:-}" ]; then
-  pass "FIREWORKS_API_KEY present via $key_source"
+have_nexus=0
+if command -v nexus >/dev/null 2>&1; then
+  have_nexus=1
+  pass "nexus CLI found: $(command -v nexus)"
 else
-  fail "FIREWORKS_API_KEY is not set" \
-    "export FIREWORKS_API_KEY=<key>, or put FIREWORKS_API_KEY=<key> in the skill repo's gitignored .env file (get one at https://app.fireworks.ai/settings/users/api-keys)"
+  fail "nexus CLI not found on PATH" \
+    "install the Nexus CLI and sign in: see https://docs.fireworks.ai/nexus/cli (do NOT run nexus claude on; this skill never needs it)"
+fi
+have_jq=0
+if command -v jq >/dev/null 2>&1; then
+  have_jq=1
+  pass "jq found: $(command -v jq)"
+else
+  fail "jq not found on PATH" "install jq: brew install jq   (or apt-get install jq)"
 fi
 
-# 3. Conflicting auth overrides in Claude Code settings files. An env block
-# in a settings file outranks the environment fw-claude.sh sets, so a
-# stored token or custom header for another provider would be sent to
-# Fireworks and fail auth. Warn, do not fail: the smoke test below is the
-# authoritative verdict.
+# 2. Nexus account signed in, with a key that is not about to expire.
+# Browser sign-in keys expire after 7 days by default.
+if [ "$have_nexus" -eq 1 ] && [ "$have_jq" -eq 1 ]; then
+  nexus_status="$(nexus status --json 2>/dev/null || true)"
+  if [ "$(printf '%s' "$nexus_status" | jq -r '.auth.signedIn // false' 2>/dev/null)" = "true" ]; then
+    pass "signed in to Nexus as account $(printf '%s' "$nexus_status" | jq -r '.auth.accountId // "unknown"')"
+    secs_left="$(printf '%s' "$nexus_status" |
+      jq -r '(.keyExpiresAt // empty) | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601 - now | floor' 2>/dev/null || true)"
+    if [ -n "$secs_left" ] && [ "$secs_left" -le 0 ]; then
+      fail "Nexus key has expired" "run: nexus login"
+    elif [ -n "$secs_left" ] && [ "$secs_left" -lt "$KEY_EXPIRY_WARN_SECS" ]; then
+      warn "Nexus key expires in $((secs_left / 3600)) hour(s)" \
+        "delegate runs fail once it expires; run nexus login to renew it"
+    fi
+  else
+    fail "not signed in to Nexus" "run: nexus login"
+  fi
+fi
+
+# 3. Global Nexus routing. `nexus claude on` writes an env block and key
+# helper into the user settings, which reroutes every Claude Code session
+# on the machine. Delegate runs do not need it (their --settings outrank
+# the user file), but it breaks the user's other sessions, so warn.
 for settings_file in "${HOME}/.claude/settings.json" ".claude/settings.json" ".claude/settings.local.json"; do
   if [ -f "$settings_file" ] &&
-    grep -Eq '"ANTHROPIC_(AUTH_TOKEN|API_KEY|CUSTOM_HEADERS)"' "$settings_file" 2>/dev/null; then
-    warn "auth override found in $settings_file" \
-      "an ANTHROPIC_AUTH_TOKEN / ANTHROPIC_API_KEY / ANTHROPIC_CUSTOM_HEADERS env entry there outranks this skill's per-run environment; if the smoke test fails, remove it (Nexus CLI users: nexus claude off)"
+    grep -Eq '"ANTHROPIC_(AUTH_TOKEN|API_KEY|CUSTOM_HEADERS|BASE_URL)"' "$settings_file" 2>/dev/null; then
+    warn "Anthropic endpoint or auth override found in $settings_file" \
+      "if Nexus is switched on globally, run nexus claude off: this skill scopes Nexus to each delegate run and does not need it"
   fi
 done
 
-# 4. The Fireworks Anthropic compatibility endpoint answers with this key
-# and model. Uses curl directly so an endpoint or key problem is separated
-# from claude CLI configuration problems.
-if [ -n "${FIREWORKS_API_KEY:-}" ]; then
-  if command -v curl >/dev/null 2>&1; then
-    body_file="$(mktemp "${TMPDIR:-/tmp}/fw-check-env.XXXXXX")"
-    err_file="$(mktemp "${TMPDIR:-/tmp}/fw-check-env.XXXXXX")"
-    trap 'rm -f "$body_file" "$err_file"' EXIT
-    http_code="$(curl -sS -o "$body_file" -w '%{http_code}' --max-time 30 \
-      -X POST "${FW_BASE_URL}/v1/messages" \
-      -H "Authorization: Bearer ${FIREWORKS_API_KEY}" \
-      -H "anthropic-version: 2023-06-01" \
-      -H "content-type: application/json" \
-      -d '{"model":"'"$DEFAULT_MODEL"'","max_tokens":16,"messages":[{"role":"user","content":"Reply with the single word: ready"}]}' \
-      2>"$err_file")" || http_code="000"
-    if [ "$http_code" = "200" ]; then
-      pass "Fireworks endpoint answered: ${FW_BASE_URL}/v1/messages (model $DEFAULT_MODEL)"
-    else
-      fail "Fireworks endpoint check failed (HTTP $http_code) at ${FW_BASE_URL}/v1/messages" \
-        "check the key is valid and has serverless access; response was: $(cat "$err_file" "$body_file" | tail -c 300 | tr '\n' ' ')"
-    fi
-  else
-    warn "curl not found, skipping the direct endpoint check" \
-      "the claude smoke test below still exercises the endpoint"
-  fi
-fi
-
-# 5. Smoke test: one-shot claude -p through fw-claude.sh, the exact path
+# 4. Smoke test: one-shot claude -p through fw-claude.sh, the exact path
 # delegate.sh uses.
 if [ "$failures" -eq 0 ]; then
   printf '...   smoke test: claude -p via fw-claude.sh (model %s, timeout %ss)\n' "$DEFAULT_MODEL" "$SMOKE_TIMEOUT_SECS"
@@ -115,7 +101,7 @@ if [ "$failures" -eq 0 ]; then
     pass "smoke test succeeded (model responded: $(printf '%s' "$smoke_output" | tail -c 200 | tr '\n' ' '))"
   else
     fail "smoke test against $DEFAULT_MODEL failed" \
-      "if the endpoint check above passed, look for conflicting ANTHROPIC_* env entries in ~/.claude/settings.json or .claude/settings.json (see any warnings above). Try manually: scripts/fw-claude.sh $DEFAULT_MODEL -p \"say hello\". Output was: $(printf '%s' "$smoke_output" | tail -c 300 | tr '\n' ' ')"
+      "try manually: scripts/fw-claude.sh '$DEFAULT_MODEL' -p \"say hello\". A 403 saying Nexus Auto is only available on Nexus means the signed-in account is not on Nexus. Output was: $(printf '%s' "$smoke_output" | tail -c 300 | tr '\n' ' ')"
   fi
 else
   printf 'skip  smoke test (fix the failures above first)\n'
