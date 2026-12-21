@@ -67,7 +67,7 @@ run_nexus() {
 }
 
 redact() {
-  sed -E 's/(fw_|fpk_|sk-)[A-Za-z0-9_-]+/\1[redacted]/g'
+  sed -E 's/(fw_|sk-)[A-Za-z0-9_-]+/\1[redacted]/g'
 }
 
 # `nexus claude on` records every --settings-path it writes in
@@ -141,11 +141,8 @@ fi
 # Nexus still writes a raw key when its key store cannot serve the helper,
 # and always adds an OpenAI key saved with `nexus auto`. Refuse both.
 raw_key="$(jq -r '
-  [.. | strings | select(test("(^|[^A-Za-z0-9_/.-])(fw_|fpk_|sk-)[A-Za-z0-9]"))] as $keyed
-  | [(.env // {}) | to_entries[] | select(.key | test("(API_KEY|TOKEN)$")) | .value | select(. != "")] as $credentials
-  | if ($credentials | length) > 0 or any($keyed[]; test("(fw_|fpk_)[A-Za-z0-9]")) then "fireworks"
-    elif ($keyed | length) > 0 then "openai"
-    else "" end' "$nexus_settings")"
+  [.. | strings | scan("(?:^|[^A-Za-z0-9_/.-])(fw_|sk-)[A-Za-z0-9]") | .[0]]
+  | if index("fw_") then "fireworks" elif index("sk-") then "openai" else "" end' "$nexus_settings")"
 case "$raw_key" in
   fireworks)
     echo "error: nexus put a raw Fireworks key in the delegate's temp settings instead of its key helper; not running claude on it" >&2

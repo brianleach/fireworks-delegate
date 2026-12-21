@@ -161,7 +161,7 @@ echo "claude ran $2"'
 @test "SIGKILL during nexus claude on: waiting runs take the lock over, one at a time" {
   stub_claude '#!/usr/bin/env bash
 echo "claude ran"'
-  STUB_NEXUS_ON_SLEEP=1 "$FW_CLAUDE" "auto[1m]" -p "hi" 3>&- &
+  STUB_NEXUS_ON_SLEEP=3 "$FW_CLAUDE" "auto[1m]" -p "hi" 3>&- &
   local killed=$! i pids=""
   wait_for "$BATS_TEST_TMPDIR/nexus-busy"
   [ "$(cat "$TMPDIR/fw-nexus-$UID.lock")" = "$killed" ]
