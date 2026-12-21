@@ -43,15 +43,20 @@ key helper), unregisters it again with `nexus claude off` on the same
 paths (Nexus records every settings path it writes in
 `~/.nexus/config.json`), and hands the copy to the delegate with `claude
 --settings`. That short step runs under a lock so parallel delegates do
-not race on the Nexus config. The temp directory is removed when the
+not race on the Nexus config; it is a kernel lock, so a killed delegate
+never leaves it held. The temp directory is removed when the
 run ends. Your
 interactive sessions and global settings are never touched, so there is
 nothing to switch back afterwards.
 
-The delegate authenticates with the key from the Nexus key store (macOS
-Keychain), fetched through `apiKeyHelper`, so the key never lands on
-disk or in a process list. That also forces API-key auth over your
-claude.ai login: Nexus Auto stays on Fireworks open models, which Nexus
+The delegate authenticates with the key from the Nexus key store (the OS
+keychain, or Nexus's encrypted file where no keychain is available),
+fetched through `apiKeyHelper`, so the scripts never write it to disk or
+put it in a process list. If Nexus writes a raw key into the temp
+settings anyway, the settings are deleted and the run is refused. The
+same goes for an OpenAI key saved with `nexus auto`, which Nexus always
+writes there: `nexus auto --providers fireworks` keeps it out. The key
+helper also forces API-key auth over your claude.ai login: Nexus Auto stays on Fireworks open models, which Nexus
 documents as zero data retention, and never bills turns to your Claude
 subscription.
 
@@ -63,7 +68,9 @@ firing, or a write outside its worktree), `delegate.sh` prints a warning
 next to the diff stat and the full denial text is in the transcript log.
 Two trade-offs of the Fireworks endpoint to know about: Anthropic's
 server-side WebSearch and WebFetch tools are unavailable (the scripts
-disallow them), and prompt caching is not applied.
+disallow them), and prompt caching should not be counted on: a live run
+has reported cache reads, but how much of a run is cached has not been
+measured.
 
 ## Install
 

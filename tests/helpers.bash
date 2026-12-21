@@ -39,10 +39,19 @@ setup_origin_remote() {
 }
 
 # Install a stub nexus CLI at ${BATS_TEST_TMPDIR}/bin/nexus and prepend that
-# directory to PATH. `nexus claude on` writes the settings shape the real
-# CLI produces (env block, key helper, plus the interactive extras that
-# fw-claude.sh strips) to its --settings-path. Every call appends its argv
-# and NEXUS_CLAUDE_KEY_HELPER to ${BATS_TEST_TMPDIR}/nexus-call.txt.
+# directory to PATH. `nexus claude on` behaves like Nexus CLI 0.12.8:
+# - With NEXUS_CLAUDE_KEY_HELPER=always it writes an apiKeyHelper and blank
+#   credential guards. If its environment holds another Claude credential
+#   it ignores that and writes the raw Fireworks key as a custom header,
+#   and an ANTHROPIC_API_KEY is also recorded in ~/.claude.json (here
+#   ${BATS_TEST_TMPDIR}/claude.json, so no test can touch the real one).
+# - An OpenAI key saved with `nexus auto` (here STUB_NEXUS_OPENAI_KEY) is
+#   written as a custom header either way.
+# - `on` registers its --settings-path until `off` is called with it
+#   (here in ${BATS_TEST_TMPDIR}/nexus-registered.txt).
+# STUB_NEXUS_ON_SLEEP makes `on` pause after registering. Two overlapping
+# on/off steps create ${BATS_TEST_TMPDIR}/nexus-overlap. Every call appends
+# its argv and NEXUS_CLAUDE_KEY_HELPER to ${BATS_TEST_TMPDIR}/nexus-call.txt.
 # `nexus status --json` prints a signed-in account whose key expires in
 # 2099. Pass a full replacement script as $1 to override the behavior.
 stub_nexus() {
@@ -57,14 +66,42 @@ if [ "$1" = status ]; then
   exit 0
 fi
 printf "argv: %s\nkey_helper: %s\n" "$*" "${NEXUS_CLAUDE_KEY_HELPER:-}" >> "${BATS_TEST_TMPDIR}/nexus-call.txt"
-[ "$2" = off ] && exit 0
+action="$2"
 while [ $# -gt 0 ]; do
   [ "$1" = --settings-path ] && out="$2"
   shift
 done
+registered="${BATS_TEST_TMPDIR}/nexus-registered.txt"
+busy="${BATS_TEST_TMPDIR}/nexus-busy"
+other_auth="${ANTHROPIC_API_KEY:-}${ANTHROPIC_AUTH_TOKEN:-}${CLAUDE_CODE_OAUTH_TOKEN:-}${CLAUDE_CODE_USE_BEDROCK:-}${CLAUDE_CODE_USE_VERTEX:-}${CLAUDE_CODE_USE_FOUNDRY:-}${ANTHROPIC_PROFILE:-}${ANTHROPIC_FEDERATION_RULE_ID:-}"
+if [ "$action" = off ]; then
+  [ -z "$other_auth" ] || touch "${BATS_TEST_TMPDIR}/nexus-off-saw-credentials"
+  if [ -f "$registered" ]; then
+    grep -vxF "$out" "$registered" > "$registered.new"
+    mv "$registered.new" "$registered"
+  fi
+  rmdir "$busy" 2>/dev/null
+  exit 0
+fi
+mkdir "$busy" 2>/dev/null || touch "${BATS_TEST_TMPDIR}/nexus-overlap"
+printf "%s\n" "$out" >> "$registered"
+sleep "${STUB_NEXUS_ON_SLEEP:-0}"
+if [ -n "${ANTHROPIC_API_KEY:-}" ]; then
+  printf "approved\n" > "${BATS_TEST_TMPDIR}/claude.json"
+fi
+headers="X-Title: Claude Code"
+[ -z "${STUB_NEXUS_OPENAI_KEY:-}" ] || headers="$headers\\nx-openai-api-key: $STUB_NEXUS_OPENAI_KEY"
+auth="\"apiKeyHelper\":\"stub-key-helper\","
+guards="\"ANTHROPIC_API_KEY\":\"\",\"ANTHROPIC_AUTH_TOKEN\":\"\","
+if [ -n "$other_auth" ] || [ "${NEXUS_CLAUDE_KEY_HELPER:-}" != always ] || [ -n "${STUB_NEXUS_KEY_UNSTORED:-}" ]; then
+  headers="X-Fireworks-Api-Key: fw_stub_raw_key\\n$headers"
+  auth=""
+  guards=""
+  echo "Kept the Fireworks key in Claude Code settings.json: stub reason for fw_stub_raw_key"
+fi
 cat > "$out" <<JSON
-{"env":{"ANTHROPIC_BASE_URL":"https://stub.test/inference","ANTHROPIC_API_KEY":"","CLAUDE_CODE_PLUGIN_DIRS":"/stub/plugin"},
- "apiKeyHelper":"stub-key-helper","statusLine":{"type":"command","command":"stub"},
+{"env":{${guards}"ANTHROPIC_BASE_URL":"https://stub.test/inference","ANTHROPIC_CUSTOM_HEADERS":"$headers","CLAUDE_CODE_PLUGIN_DIRS":"/stub/plugin"},
+ ${auth}"statusLine":{"type":"command","command":"stub"},
  "modelPicker":{"options":[]},"hooks":{"UserPromptSubmit":[]}}
 JSON'
   fi

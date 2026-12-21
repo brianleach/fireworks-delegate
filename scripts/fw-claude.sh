@@ -41,44 +41,123 @@ done
 # Nexus Auto stays on Fireworks open models and never bills turns to the
 # user's Claude subscription.
 state_dir="$(mktemp -d "${TMPDIR:-/tmp}/fw-nexus.XXXXXX")"
-lock_dir="${TMPDIR:-/tmp}/fw-nexus.lock"
-have_lock=0
-# shellcheck disable=SC2329 # invoked by the EXIT trap
-cleanup() {
-  rm -rf "$state_dir"
-  if [ "$have_lock" -eq 1 ]; then rmdir "$lock_dir" 2>/dev/null || true; fi
+nexus_settings="$state_dir/nexus-settings.json"
+nexus_paths=(--settings-path "$nexus_settings" --data-dir "$state_dir/data")
+
+# Any other Claude credential or provider switch in the environment makes
+# Nexus ignore NEXUS_CLAUDE_KEY_HELPER and write the raw key into the
+# settings file, and an ANTHROPIC_API_KEY also makes it edit
+# ~/.claude.json. claude itself would pick these over the key helper. So
+# nexus and claude both run without them.
+without_other_auth=(env
+  -u ANTHROPIC_API_KEY
+  -u ANTHROPIC_AUTH_TOKEN
+  -u ANTHROPIC_PROFILE
+  -u ANTHROPIC_FEDERATION_RULE_ID
+  -u CLAUDE_CODE_OAUTH_TOKEN
+  -u CLAUDE_CODE_USE_BEDROCK
+  -u CLAUDE_CODE_USE_VERTEX
+  -u CLAUDE_CODE_USE_FOUNDRY
+)
+
+# nexus does not inherit the lock (fd 9), so a background process it
+# starts cannot keep it.
+run_nexus() {
+  "${without_other_auth[@]}" NEXUS_CLAUDE_KEY_HELPER=always nexus "$@" 2>&1 9>&-
 }
-trap cleanup EXIT
+
+redact() {
+  sed -E 's/(fw_|fpk_|sk-)[A-Za-z0-9_-]+/\1[redacted]/g'
+}
 
 # `nexus claude on` records every --settings-path it writes in
-# ~/.nexus/config.json and marks the claude harness enabled there, so
-# each run unregisters with `nexus claude off` on the same paths as soon
-# as the settings are copied out. Parallel delegates would race on that
-# read-modify-write, so the on/copy/off step runs under a lock.
+# ~/.nexus/config.json and marks the claude harness enabled there. From
+# the moment it starts until `nexus claude off` has run on the same
+# paths, every way out of this script has to go through unregister.
+registered=0
+unregister() {
+  local out
+  if ! out="$(run_nexus claude off "${nexus_paths[@]}")"; then
+    echo "error: nexus claude off failed for the delegate's temp settings ($nexus_settings); check ~/.nexus/config.json" >&2
+    printf '%s\n' "$out" | redact >&2
+    return 1
+  fi
+  registered=0
+}
+
+# shellcheck disable=SC2317,SC2329 # invoked by the EXIT trap
+cleanup() {
+  trap '' TERM INT HUP ALRM
+  if [ "$registered" -eq 1 ]; then unregister || true; fi
+  rm -rf "$state_dir"
+}
+trap cleanup EXIT
+# Explicit traps make bash wait for a running nexus before it exits, so
+# `off` never overtakes an `on` that is still writing.
+trap 'exit 143' TERM
+trap 'exit 130' INT
+trap 'exit 129' HUP
+trap 'exit 142' ALRM
+
+# Parallel delegates would race on Nexus's read-modify-write of that
+# config, so the on/copy/off step runs under a lock. It is a kernel lock on
+# fd 9, which goes away with its owner even on SIGKILL: there is no stale
+# lock to detect, and no race between waiters over who removes it. The
+# file only records the owner's pid for the timeout message. macOS has no
+# flock command, but perl takes the same lock on the shell's descriptor.
+lock_file="${TMPDIR:-/tmp}/fw-nexus-$UID.lock"
+try_lock() {
+  if command -v flock >/dev/null 2>&1; then
+    flock -n 9
+  else
+    perl -e 'use Fcntl ":flock"; open(my $lock, ">>&=", 9) or exit 1; exit(flock($lock, LOCK_EX | LOCK_NB) ? 0 : 1)'
+  fi
+}
+exec 9>>"$lock_file"
 lock_wait_ticks=$((${FW_NEXUS_LOCK_WAIT_SECS:-60} * 2))
 waited=0
-until mkdir "$lock_dir" 2>/dev/null; do
+until try_lock; do
   if [ "$waited" -ge "$lock_wait_ticks" ]; then
-    echo "error: timed out waiting for $lock_dir (remove it if no delegate is starting)" >&2
+    echo "error: timed out waiting for $lock_file, held by pid $(cat "$lock_file")" >&2
     exit 1
   fi
   sleep 0.5
   waited=$((waited + 1))
 done
-have_lock=1
+printf '%s\n' "$$" >"$lock_file"
 
-nexus_settings="$state_dir/nexus-settings.json"
 printf '{}\n' >"$nexus_settings"
-nexus_paths=(--settings-path "$nexus_settings" --data-dir "$state_dir/data")
 nexus_args=(claude on --non-interactive --skip-install-check "${nexus_paths[@]}")
 if [ -n "${FW_BASE_URL:-}" ]; then
   nexus_args+=(--base-url "$FW_BASE_URL")
 fi
-if ! nexus_out="$(NEXUS_CLAUDE_KEY_HELPER=always nexus "${nexus_args[@]}" 2>&1)"; then
+registered=1
+if ! nexus_out="$(run_nexus "${nexus_args[@]}")"; then
   echo "error: nexus could not build delegate settings (signed in? run: nexus login)" >&2
-  printf '%s\n' "$nexus_out" | sed -E 's/fw_[A-Za-z0-9]+/fw_[redacted]/g' >&2
+  printf '%s\n' "$nexus_out" | redact >&2
   exit 1
 fi
+
+# Nexus still writes a raw key when its key store cannot serve the helper,
+# and always adds an OpenAI key saved with `nexus auto`. Refuse both.
+raw_key="$(jq -r '
+  [.. | strings | select(test("(^|[^A-Za-z0-9_/.-])(fw_|fpk_|sk-)[A-Za-z0-9]"))] as $keyed
+  | [(.env // {}) | to_entries[] | select(.key | test("(API_KEY|TOKEN)$")) | .value | select(. != "")] as $credentials
+  | if ($credentials | length) > 0 or any($keyed[]; test("(fw_|fpk_)[A-Za-z0-9]")) then "fireworks"
+    elif ($keyed | length) > 0 then "openai"
+    else "" end' "$nexus_settings")"
+case "$raw_key" in
+  fireworks)
+    echo "error: nexus put a raw Fireworks key in the delegate's temp settings instead of its key helper; not running claude on it" >&2
+    printf '%s\n' "$nexus_out" | grep 'Kept the Fireworks key' | redact >&2 || true
+    exit 1
+    ;;
+  openai)
+    echo "error: nexus put the OpenAI key saved with 'nexus auto' in the delegate's temp settings; not running claude on it" >&2
+    echo "keep it out with: nexus auto --providers fireworks (nexus auto --reset undoes that; both apply to all your Nexus use)" >&2
+    exit 1
+    ;;
+esac
 
 # Keep only the connection: the env block and the key helper. Nexus's
 # status line, rate hook, model picker, and plugin are interactive extras
@@ -95,13 +174,8 @@ jq --arg model "$model" '{
     }),
     apiKeyHelper: .apiKeyHelper
   }' "$nexus_settings" >"$settings_file"
-if ! nexus_out="$(nexus claude off "${nexus_paths[@]}" 2>&1)"; then
-  echo "error: nexus claude off failed for the delegate's temp settings; check ~/.nexus/config.json" >&2
-  printf '%s\n' "$nexus_out" | sed -E 's/fw_[A-Za-z0-9]+/fw_[redacted]/g' >&2
-  exit 1
-fi
-rmdir "$lock_dir"
-have_lock=0
+unregister || exit 1
+exec 9>&-
 
 if [ "$(jq -r '.apiKeyHelper // empty' "$settings_file")" = "" ] ||
   [ "$(jq -r '.env.ANTHROPIC_BASE_URL // empty' "$settings_file")" = "" ]; then
@@ -112,11 +186,9 @@ fi
 # Every model slot points at the delegate model: with API-key auth to
 # Fireworks, a slot left on a Claude model would fail for lack of an
 # Anthropic credential. WebSearch and WebFetch are Anthropic server-side
-# tools the Fireworks endpoint rejects. ANTHROPIC_API_KEY, AUTH_TOKEN,
-# and the cloud-provider switches are dropped so only the key helper
-# authenticates. CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT
-# keeps claude from hanging on the context-window lookup for model IDs
-# it does not know.
+# tools the Fireworks endpoint rejects.
+# CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT keeps claude from
+# hanging on the context-window lookup for model IDs it does not know.
 #
 # Not exec, so the EXIT trap can remove the temp dir. claude runs as a
 # background child instead, with stdin passed through explicitly, and
@@ -124,12 +196,7 @@ fi
 # perl alarm on machines without coreutils) signals only this wrapper,
 # and without forwarding claude would keep editing the worktree after
 # the run was declared over.
-env \
-  -u ANTHROPIC_API_KEY \
-  -u ANTHROPIC_AUTH_TOKEN \
-  -u CLAUDE_CODE_USE_BEDROCK \
-  -u CLAUDE_CODE_USE_VERTEX \
-  -u CLAUDE_CODE_USE_FOUNDRY \
+"${without_other_auth[@]}" \
   ANTHROPIC_SMALL_FAST_MODEL="$model" \
   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
   CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT=1 \

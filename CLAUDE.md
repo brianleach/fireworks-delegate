@@ -37,11 +37,16 @@ Claude subagents.
   global Claude Code configuration: it breaks their other sessions.
   `nexus claude on` is only ever called with `--settings-path` and
   `--data-dir` pointed at a temp dir, followed by `nexus claude off` on
-  the same paths, under a lock, so `~/.nexus/config.json` is left as found.
+  the same paths, under a lock, so `~/.nexus/config.json` keeps no enabled
+  claude entry or temp path from a run (the first run on a config without
+  a claude entry adds a disabled one). Every exit path after `on` starts
+  must run `off`; only SIGKILL can skip it.
 - The only credential is the user's Nexus key, read from the Nexus key
   store through `apiKeyHelper`. Never put it on argv, in a file, or in a
-  log. Delegates use API-key auth, never the claude.ai login, so Nexus
-  Auto stays on Fireworks open models.
+  log. Run every `nexus claude` call through `run_nexus`: with another
+  Claude credential in the environment, Nexus writes the raw key instead.
+  Delegates use API-key auth, never the claude.ai login, so Nexus Auto
+  stays on Fireworks open models.
 - Delegate sessions use `--permission-mode acceptEdits --allowedTools Bash`,
   never `--dangerously-skip-permissions`.
 - AGENTS.md is a symlink to this file. Edit CLAUDE.md only.

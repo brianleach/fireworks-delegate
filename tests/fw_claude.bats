@@ -107,26 +107,173 @@ echo "claude ran"'
   [[ "$output" != *"claude ran"* ]]
 }
 
+# Take the delegate lock from another process and keep it for $1 seconds.
+hold_lock() {
+  lock_file="$TMPDIR/fw-nexus-$UID.lock"
+  printf '4242\n' >"$lock_file"
+  perl -e 'use Fcntl ":flock"; open(F, ">>", $ARGV[0]) or die; flock(F, LOCK_EX) or die; open(R, ">", $ARGV[2]); sleep $ARGV[1]' \
+    "$lock_file" "$1" "$BATS_TEST_TMPDIR/lock-held" 3>&- &
+  wait_for "$BATS_TEST_TMPDIR/lock-held"
+}
+
+# Wait up to 10 seconds for a path to exist.
+wait_for() {
+  local tries=0
+  until [ -e "$1" ]; do
+    tries=$((tries + 1))
+    [ "$tries" -lt 100 ] || return 1
+    sleep 0.1
+  done
+}
+
 @test "a held lock makes the run wait, then proceeds once released" {
   stub_claude '#!/usr/bin/env bash
 echo "claude ran"'
-  mkdir -p "$TMPDIR/fw-nexus.lock"
-  ( sleep 2; rmdir "$TMPDIR/fw-nexus.lock" ) &
+  hold_lock 2
+  local start=$SECONDS
   run "$FW_CLAUDE" "auto[1m]" -p "hi"
   [ "$status" -eq 0 ]
   [[ "$output" == *"claude ran"* ]]
-  [ ! -e "$TMPDIR/fw-nexus.lock" ]
+  [ $((SECONDS - start)) -ge 1 ]
 }
 
-@test "a lock held past FW_NEXUS_LOCK_WAIT_SECS: exits nonzero naming the lock" {
+@test "a lock held past FW_NEXUS_LOCK_WAIT_SECS: exits nonzero naming the lock and its owner" {
   stub_claude '#!/usr/bin/env bash
 echo "claude ran"'
-  mkdir -p "$TMPDIR/fw-nexus.lock"
+  hold_lock 4
   run env FW_NEXUS_LOCK_WAIT_SECS=1 "$FW_CLAUDE" "auto[1m]" -p "hi"
   [ "$status" -ne 0 ]
-  [[ "$output" == *"timed out waiting for"*"fw-nexus.lock"* ]]
+  [[ "$output" == *"timed out waiting for $lock_file, held by pid 4242"* ]]
   [[ "$output" != *"claude ran"* ]]
-  [ -d "$TMPDIR/fw-nexus.lock" ]
+  [ ! -e "$BATS_TEST_TMPDIR/nexus-call.txt" ]
+}
+
+@test "the lock is free while claude runs" {
+  stub_claude '#!/usr/bin/env bash
+[ "$2" = nested ] || FW_NEXUS_LOCK_WAIT_SECS=1 "$FW_CLAUDE" nested -p "hi"
+echo "claude ran $2"'
+  export FW_CLAUDE
+  run "$FW_CLAUDE" "auto[1m]" -p "hi"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"claude ran nested"* ]]
+}
+
+@test "SIGKILL during nexus claude on: waiting runs take the lock over, one at a time" {
+  stub_claude '#!/usr/bin/env bash
+echo "claude ran"'
+  STUB_NEXUS_ON_SLEEP=1 "$FW_CLAUDE" "auto[1m]" -p "hi" 3>&- &
+  local killed=$! i pids=""
+  wait_for "$BATS_TEST_TMPDIR/nexus-busy"
+  [ "$(cat "$TMPDIR/fw-nexus-$UID.lock")" = "$killed" ]
+  for i in 1 2 3 4; do
+    STUB_NEXUS_ON_SLEEP=0.3 "$FW_CLAUDE" "auto[1m]" -p "hi" >"$BATS_TEST_TMPDIR/out.$i" 2>&1 3>&- &
+    pids="$pids $!"
+  done
+  kill -KILL "$killed"
+  wait "$killed" || true
+  # The killed run never reached off, so its own busy marker is stale.
+  sleep 0.5
+  rmdir "$BATS_TEST_TMPDIR/nexus-busy"
+  for i in $pids; do wait "$i"; done
+  for i in 1 2 3 4; do grep -q "claude ran" "$BATS_TEST_TMPDIR/out.$i"; done
+  [ ! -e "$BATS_TEST_TMPDIR/nexus-overlap" ]
+}
+
+@test "without flock on PATH the lock still excludes, through perl" {
+  stub_claude '#!/usr/bin/env bash
+echo "claude ran"'
+  local safe_bin="$BATS_TEST_TMPDIR/safe-bin" tool
+  mkdir -p "$safe_bin"
+  for tool in bash env jq sed grep perl mktemp mkdir rmdir rm mv cat sleep touch; do
+    ln -s "$(command -v "$tool")" "$safe_bin/$tool"
+  done
+  hold_lock 4
+  run env "PATH=$BATS_TEST_TMPDIR/bin:$safe_bin" FW_NEXUS_LOCK_WAIT_SECS=1 "$FW_CLAUDE" "auto[1m]" -p "hi"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"timed out waiting for"* ]]
+  wait
+  run env "PATH=$BATS_TEST_TMPDIR/bin:$safe_bin" "$FW_CLAUDE" "auto[1m]" -p "hi"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"claude ran"* ]]
+}
+
+@test "credentials exported in the shell reach neither nexus nor claude" {
+  stub_claude '#!/usr/bin/env bash
+echo "claude ran"
+env | grep -E "^(ANTHROPIC_(API_KEY|AUTH_TOKEN|PROFILE|FEDERATION_RULE_ID)|CLAUDE_CODE_(OAUTH_TOKEN|USE_[A-Z]+))=" || true'
+  local name
+  for name in ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN \
+    CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY \
+    ANTHROPIC_PROFILE ANTHROPIC_FEDERATION_RULE_ID; do
+    run env "$name=leftover" "$FW_CLAUDE" "auto[1m]" -p "hi"
+    echo "$name: $output"
+    [ "$status" -eq 0 ]
+    [ "$output" = "claude ran" ]
+  done
+  [ ! -e "$BATS_TEST_TMPDIR/claude.json" ]
+  [ ! -e "$BATS_TEST_TMPDIR/nexus-off-saw-credentials" ]
+}
+
+@test "a raw Fireworks key in the temp settings: refuses with Nexus's reason, no key shown" {
+  stub_claude '#!/usr/bin/env bash
+echo "claude ran"'
+  run env STUB_NEXUS_KEY_UNSTORED=1 "$FW_CLAUDE" "auto[1m]" -p "hi"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"raw Fireworks key"* ]]
+  [[ "$output" == *"stub reason for fw_[redacted]"* ]]
+  [[ "$output" != *"stub_raw_key"* ]]
+  [[ "$output" != *"claude ran"* ]]
+  [ ! -s "$BATS_TEST_TMPDIR/nexus-registered.txt" ]
+  [ -z "$(ls -d "$TMPDIR"/fw-nexus.* 2>/dev/null)" ]
+}
+
+@test "an OpenAI key saved in Nexus: refuses, says how to keep it out, no key shown" {
+  stub_claude '#!/usr/bin/env bash
+echo "claude ran"'
+  run env STUB_NEXUS_OPENAI_KEY=sk-stub-openai "$FW_CLAUDE" "auto[1m]" -p "hi"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"OpenAI key"* ]]
+  [[ "$output" == *"nexus auto --providers fireworks"* ]]
+  [[ "$output" != *"stub-openai"* ]]
+  [[ "$output" != *"claude ran"* ]]
+  [ ! -s "$BATS_TEST_TMPDIR/nexus-registered.txt" ]
+}
+
+@test "a signal during nexus claude on: unregisters, then removes the temp dir and frees the lock" {
+  stub_claude '#!/usr/bin/env bash
+echo "claude ran"'
+  local sig wrapper code
+  for sig in TERM HUP ALRM; do
+    rm -rf "$BATS_TEST_TMPDIR/nexus-busy"
+    STUB_NEXUS_ON_SLEEP=1 "$FW_CLAUDE" "auto[1m]" -p "hi" >"$BATS_TEST_TMPDIR/out" 2>&1 3>&- &
+    wrapper=$!
+    wait_for "$BATS_TEST_TMPDIR/nexus-busy"
+    [ -s "$BATS_TEST_TMPDIR/nexus-registered.txt" ]
+    kill -"$sig" "$wrapper"
+    code=0
+    wait "$wrapper" || code=$?
+    [ "$code" -gt 128 ]
+    [ ! -s "$BATS_TEST_TMPDIR/nexus-registered.txt" ]
+    [ -z "$(ls -d "$TMPDIR"/fw-nexus.* 2>/dev/null)" ]
+    run cat "$BATS_TEST_TMPDIR/out"
+    [[ "$output" != *"claude ran"* ]]
+  done
+  run env FW_NEXUS_LOCK_WAIT_SECS=1 "$FW_CLAUDE" "auto[1m]" -p "hi"
+  [ "$status" -eq 0 ]
+}
+
+@test "unreadable settings from nexus: still unregisters before exiting" {
+  stub_nexus '#!/usr/bin/env bash
+echo "$2" >> "$BATS_TEST_TMPDIR/nexus-actions.txt"
+[ "$2" = off ] && exit 0
+while [ $# -gt 0 ]; do [ "$1" = --settings-path ] && out="$2"; shift; done
+echo "{broken" > "$out"'
+  stub_claude '#!/usr/bin/env bash
+echo "claude ran"'
+  run "$FW_CLAUDE" "auto[1m]" -p "hi"
+  [ "$status" -ne 0 ]
+  [[ "$output" != *"claude ran"* ]]
+  [ "$(tr '\n' ' ' <"$BATS_TEST_TMPDIR/nexus-actions.txt")" = "on off " ]
 }
 
 @test "runs claude on the trimmed Nexus settings with every model slot pinned" {
