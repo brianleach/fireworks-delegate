@@ -55,10 +55,13 @@ fetched through `apiKeyHelper`, so the scripts never write it to disk or
 put it in a process list. If Nexus writes a raw key into the temp
 settings anyway, the settings are deleted and the run is refused. The
 same goes for an OpenAI key saved with `nexus auto`, which Nexus always
-writes there: `nexus auto --providers fireworks` keeps it out. The key
-helper also forces API-key auth over your claude.ai login: Nexus Auto stays on Fireworks open models, which Nexus
-documents as zero data retention, and never bills turns to your Claude
-subscription.
+writes there: `nexus auto --providers fireworks` keeps it out. Provider
+settings of your own (Bedrock, Vertex, Foundry, or an Anthropic proxy set
+with `ANTHROPIC_BASE_URL`), exported or in `~/.claude/settings.json`, are
+overridden for delegates, which go to Fireworks. The key helper
+also forces API-key auth over your claude.ai login: Nexus Auto stays on
+Fireworks open models, which Nexus documents as zero data retention, and
+never bills turns to your Claude subscription.
 
 Delegate sessions run with edits auto-accepted and the Bash tool
 pre-approved (they must run your test suite), not with a blanket

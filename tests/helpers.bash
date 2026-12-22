@@ -48,8 +48,11 @@ setup_origin_remote() {
 # - An OpenAI key saved with `nexus auto` (here STUB_NEXUS_OPENAI_KEY) is
 #   written as a custom header either way.
 # - `on` registers its --settings-path until `off` is called with it
-#   (here in ${BATS_TEST_TMPDIR}/nexus-registered.txt).
-# STUB_NEXUS_ON_SLEEP makes `on` pause after registering. Two overlapping
+#   (here in ${BATS_TEST_TMPDIR}/nexus-registered.txt). `off` fails and
+#   leaves the entry when the settings file is not valid JSON.
+# STUB_NEXUS_ON_SLEEP makes `on` pause after registering,
+# STUB_NEXUS_OFF_SLEEP makes `off` pause before unregistering, and
+# STUB_NEXUS_BROKEN_JSON makes `on` write a settings file that is cut off. Two overlapping
 # on/off steps create ${BATS_TEST_TMPDIR}/nexus-overlap. Every call appends
 # its argv and NEXUS_CLAUDE_KEY_HELPER to ${BATS_TEST_TMPDIR}/nexus-call.txt.
 # `nexus status --json` prints a signed-in account whose key expires in
@@ -73,19 +76,34 @@ while [ $# -gt 0 ]; do
 done
 registered="${BATS_TEST_TMPDIR}/nexus-registered.txt"
 busy="${BATS_TEST_TMPDIR}/nexus-busy"
+# Set when on or off can use the lock descriptor of fw-claude.sh.
+if { true >&9; } 2>/dev/null; then touch "${BATS_TEST_TMPDIR}/nexus-has-lock-fd"; fi
 other_auth="${ANTHROPIC_API_KEY:-}${ANTHROPIC_AUTH_TOKEN:-}${CLAUDE_CODE_OAUTH_TOKEN:-}${CLAUDE_CODE_USE_BEDROCK:-}${CLAUDE_CODE_USE_VERTEX:-}${CLAUDE_CODE_USE_FOUNDRY:-}${ANTHROPIC_PROFILE:-}${ANTHROPIC_FEDERATION_RULE_ID:-}"
 if [ "$action" = off ]; then
   [ -z "$other_auth" ] || touch "${BATS_TEST_TMPDIR}/nexus-off-saw-credentials"
+  if [ -e "$busy/on-running" ]; then touch "${BATS_TEST_TMPDIR}/nexus-off-during-on"; fi
+  touch "${BATS_TEST_TMPDIR}/nexus-off-started"
+  sleep "${STUB_NEXUS_OFF_SLEEP:-0}"
+  if ! jq -e . "$out" >/dev/null 2>&1; then
+    echo "$out is not valid JSON"
+    exit 1
+  fi
   if [ -f "$registered" ]; then
     grep -vxF "$out" "$registered" > "$registered.new"
     mv "$registered.new" "$registered"
   fi
-  rmdir "$busy" 2>/dev/null
+  rm -rf "$busy"
   exit 0
 fi
 mkdir "$busy" 2>/dev/null || touch "${BATS_TEST_TMPDIR}/nexus-overlap"
+touch "$busy/on-running"
 printf "%s\n" "$out" >> "$registered"
 sleep "${STUB_NEXUS_ON_SLEEP:-0}"
+rm -f "$busy/on-running"
+if [ -n "${STUB_NEXUS_BROKEN_JSON:-}" ]; then
+  echo "{broken" > "$out"
+  exit 0
+fi
 if [ -n "${ANTHROPIC_API_KEY:-}" ]; then
   printf "approved\n" > "${BATS_TEST_TMPDIR}/claude.json"
 fi

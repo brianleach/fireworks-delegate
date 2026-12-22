@@ -49,16 +49,24 @@ nexus_paths=(--settings-path "$nexus_settings" --data-dir "$state_dir/data")
 # settings file, and an ANTHROPIC_API_KEY also makes it edit
 # ~/.claude.json. claude itself would pick these over the key helper. So
 # nexus and claude both run without them.
+provider_switches=(
+  CLAUDE_CODE_USE_BEDROCK
+  CLAUDE_CODE_USE_VERTEX
+  CLAUDE_CODE_USE_FOUNDRY
+  CLAUDE_CODE_USE_MANTLE
+  CLAUDE_CODE_USE_ANTHROPIC_AWS
+  CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD
+)
 without_other_auth=(env
   -u ANTHROPIC_API_KEY
   -u ANTHROPIC_AUTH_TOKEN
   -u ANTHROPIC_PROFILE
   -u ANTHROPIC_FEDERATION_RULE_ID
   -u CLAUDE_CODE_OAUTH_TOKEN
-  -u CLAUDE_CODE_USE_BEDROCK
-  -u CLAUDE_CODE_USE_VERTEX
-  -u CLAUDE_CODE_USE_FOUNDRY
 )
+for name in "${provider_switches[@]}"; do
+  without_other_auth+=(-u "$name")
+done
 
 # nexus does not inherit the lock (fd 9), so a background process it
 # starts cannot keep it.
@@ -77,6 +85,9 @@ redact() {
 registered=0
 unregister() {
   local out
+  # `off` refuses a settings file that is not valid JSON, and nothing in
+  # this one is needed any more.
+  printf '{}\n' >"$nexus_settings"
   if ! out="$(run_nexus claude off "${nexus_paths[@]}")"; then
     echo "error: nexus claude off failed for the delegate's temp settings ($nexus_settings); check ~/.nexus/config.json" >&2
     printf '%s\n' "$out" | redact >&2
@@ -159,16 +170,18 @@ esac
 # Keep only the connection: the env block and the key helper. Nexus's
 # status line, rate hook, model picker, and plugin are interactive extras
 # a headless delegate does not need, and the picker would leak Fireworks
-# models into the user's shared /model cache.
+# models into the user's shared /model cache. The provider switches are
+# blanked because one set in ~/.claude/settings.json would otherwise send
+# the delegate, and the key, to that provider.
 settings_file="$state_dir/settings.json"
-jq --arg model "$model" '{
+jq --arg model "$model" --arg switches "${provider_switches[*]}" '{
     env: ((.env // {}) | del(.CLAUDE_CODE_PLUGIN_DIRS) + {
       ANTHROPIC_MODEL: $model,
       ANTHROPIC_DEFAULT_OPUS_MODEL: $model,
       ANTHROPIC_DEFAULT_SONNET_MODEL: $model,
       ANTHROPIC_DEFAULT_HAIKU_MODEL: $model,
       CLAUDE_CODE_SUBAGENT_MODEL: $model
-    }),
+    } + ($switches | split(" ") | map({(.): ""}) | add)),
     apiKeyHelper: .apiKeyHelper
   }' "$nexus_settings" >"$settings_file"
 unregister || exit 1

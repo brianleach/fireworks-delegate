@@ -173,7 +173,7 @@ echo "claude ran"'
   wait "$killed" || true
   # The killed run never reached off, so its own busy marker is stale.
   sleep 0.5
-  rmdir "$BATS_TEST_TMPDIR/nexus-busy"
+  rm -rf "$BATS_TEST_TMPDIR/nexus-busy"
   for i in $pids; do wait "$i"; done
   for i in 1 2 3 4; do grep -q "claude ran" "$BATS_TEST_TMPDIR/out.$i"; done
   [ ! -e "$BATS_TEST_TMPDIR/nexus-overlap" ]
@@ -200,10 +200,12 @@ echo "claude ran"'
 @test "credentials exported in the shell reach neither nexus nor claude" {
   stub_claude '#!/usr/bin/env bash
 echo "claude ran"
-env | grep -E "^(ANTHROPIC_(API_KEY|AUTH_TOKEN|PROFILE|FEDERATION_RULE_ID)|CLAUDE_CODE_(OAUTH_TOKEN|USE_[A-Z]+))=" || true'
+env | grep -E "^(ANTHROPIC_(API_KEY|AUTH_TOKEN|PROFILE|FEDERATION_RULE_ID)|CLAUDE_CODE_(OAUTH_TOKEN|USE_[A-Z_]+))=" || true'
   local name
   for name in ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN \
     CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY \
+    CLAUDE_CODE_USE_MANTLE CLAUDE_CODE_USE_ANTHROPIC_AWS \
+    CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD \
     ANTHROPIC_PROFILE ANTHROPIC_FEDERATION_RULE_ID; do
     run env "$name=leftover" "$FW_CLAUDE" "auto[1m]" -p "hi"
     echo "$name: $output"
@@ -253,6 +255,7 @@ echo "claude ran"'
     code=0
     wait "$wrapper" || code=$?
     [ "$code" -gt 128 ]
+    [ ! -e "$BATS_TEST_TMPDIR/nexus-off-during-on" ]
     [ ! -s "$BATS_TEST_TMPDIR/nexus-registered.txt" ]
     [ -z "$(ls -d "$TMPDIR"/fw-nexus.* 2>/dev/null)" ]
     run cat "$BATS_TEST_TMPDIR/out"
@@ -262,18 +265,63 @@ echo "claude ran"'
   [ "$status" -eq 0 ]
 }
 
-@test "unreadable settings from nexus: still unregisters before exiting" {
-  stub_nexus '#!/usr/bin/env bash
-echo "$2" >> "$BATS_TEST_TMPDIR/nexus-actions.txt"
-[ "$2" = off ] && exit 0
-while [ $# -gt 0 ]; do [ "$1" = --settings-path ] && out="$2"; shift; done
-echo "{broken" > "$out"'
+@test "more signals while nexus claude off runs in cleanup do not stop it" {
+  stub_claude '#!/usr/bin/env bash
+echo "claude ran"'
+  # Its own process group, so the second signal also reaches nexus itself.
+  STUB_NEXUS_ON_SLEEP=1 STUB_NEXUS_OFF_SLEEP=1 perl -e 'setpgrp(0, 0); exec @ARGV' \
+    "$FW_CLAUDE" "auto[1m]" -p "hi" >"$BATS_TEST_TMPDIR/out" 2>&1 3>&- &
+  local wrapper=$!
+  wait_for "$BATS_TEST_TMPDIR/nexus-busy/on-running"
+  kill -TERM "$wrapper"
+  wait_for "$BATS_TEST_TMPDIR/nexus-off-started"
+  kill -TERM -- "-$wrapper"
+  wait "$wrapper" || true
+  [ ! -s "$BATS_TEST_TMPDIR/nexus-registered.txt" ]
+  [ -z "$(ls -d "$TMPDIR"/fw-nexus.* 2>/dev/null)" ]
+}
+
+@test "nexus does not inherit the lock descriptor" {
   stub_claude '#!/usr/bin/env bash
 echo "claude ran"'
   run "$FW_CLAUDE" "auto[1m]" -p "hi"
+  [ "$status" -eq 0 ]
+  [ ! -e "$BATS_TEST_TMPDIR/nexus-has-lock-fd" ]
+}
+
+@test "settings from nexus that are not valid JSON: still unregisters before exiting" {
+  stub_claude '#!/usr/bin/env bash
+echo "claude ran"'
+  run env STUB_NEXUS_BROKEN_JSON=1 "$FW_CLAUDE" "auto[1m]" -p "hi"
   [ "$status" -ne 0 ]
   [[ "$output" != *"claude ran"* ]]
-  [ "$(tr '\n' ' ' <"$BATS_TEST_TMPDIR/nexus-actions.txt")" = "on off " ]
+  [[ "$output" != *"nexus claude off failed"* ]]
+  [ -e "$BATS_TEST_TMPDIR/nexus-registered.txt" ]
+  [ ! -s "$BATS_TEST_TMPDIR/nexus-registered.txt" ]
+}
+
+@test "cloud provider switches in the shell or user settings do not reach the delegate" {
+  # Like claude, which lets --settings outrank the user settings file, and
+  # both outrank the environment.
+  stub_claude '#!/usr/bin/env bash
+while [ $# -gt 0 ]; do [ "$1" = --settings ] && settings="$2"; shift; done
+jq -rn --slurpfile user "$HOME/.claude/settings.json" --slurpfile delegate "$settings" "
+  env + \$user[0].env + \$delegate[0].env | to_entries[]
+  | select((.key | startswith(\"CLAUDE_CODE_USE_\")) and .value != \"\") | .key"
+echo "claude ran"'
+  mkdir -p "$BATS_TEST_TMPDIR/home/.claude"
+  local name
+  for name in BEDROCK VERTEX FOUNDRY MANTLE ANTHROPIC_AWS ANTHROPIC_GOOGLE_CLOUD; do
+    name="CLAUDE_CODE_USE_$name"
+    printf '{"env":{}}\n' >"$BATS_TEST_TMPDIR/home/.claude/settings.json"
+    run env "HOME=$BATS_TEST_TMPDIR/home" "$name=1" "$FW_CLAUDE" "auto[1m]" -p "hi"
+    echo "shell: $output"
+    [ "$output" = "claude ran" ]
+    printf '{"env":{"%s":"1"}}\n' "$name" >"$BATS_TEST_TMPDIR/home/.claude/settings.json"
+    run env "HOME=$BATS_TEST_TMPDIR/home" "$FW_CLAUDE" "auto[1m]" -p "hi"
+    echo "settings: $output"
+    [ "$output" = "claude ran" ]
+  done
 }
 
 @test "runs claude on the trimmed Nexus settings with every model slot pinned" {
