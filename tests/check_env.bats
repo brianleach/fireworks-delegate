@@ -1,7 +1,6 @@
-# Tests for scripts/check-env.sh. Offline failure paths only: no claude
-# on PATH, no Fireworks key, no network. The endpoint check and smoke test
-# are never exercised. FW_ENV_FILE points at a nonexistent file so a real
-# .env in the developer's checkout cannot leak into the tests.
+# Tests for scripts/check-env.sh. Offline failure paths only: claude is
+# never on PATH, so the smoke test is always skipped and no network call
+# is made. nexus is a stub when present.
 
 load helpers
 
@@ -10,58 +9,81 @@ setup() {
   CHECK_ENV="${REPO_ROOT}/scripts/check-env.sh"
   FAKE_HOME="${BATS_TEST_TMPDIR}/home"
   mkdir -p "$FAKE_HOME"
-  # A PATH with the standard unix tools but no claude.
-  mkdir -p "${BATS_TEST_TMPDIR}/bin"
-  OFFLINE_PATH="${BATS_TEST_TMPDIR}/bin:/usr/bin:/bin"
-  NO_ENV_FILE="${BATS_TEST_TMPDIR}/no-env"
+  # A PATH with only the tools check-env needs, plus whatever stubs a test
+  # puts in bin/. No claude, so the smoke test never runs.
+  SAFE_BIN="${BATS_TEST_TMPDIR}/safe-bin"
+  mkdir -p "$SAFE_BIN" "${BATS_TEST_TMPDIR}/bin"
+  local tool
+  for tool in bash env dirname grep jq cat tr tail; do
+    ln -sf "$(command -v "$tool")" "$SAFE_BIN/$tool"
+  done
+  OFFLINE_PATH="${BATS_TEST_TMPDIR}/bin:$SAFE_BIN"
 }
 
-@test "PATH without claude: exits nonzero with an install hint" {
-  run env -u FIREWORKS_API_KEY "PATH=$OFFLINE_PATH" "HOME=$FAKE_HOME" \
-    "FW_ENV_FILE=$NO_ENV_FILE" "$CHECK_ENV"
+run_check_env() {
+  run env "PATH=$OFFLINE_PATH" "HOME=$FAKE_HOME" "$CHECK_ENV"
+}
+
+@test "PATH without claude: exits nonzero with an install hint and NOT READY" {
+  stub_nexus
+  run_check_env
   [ "$status" -ne 0 ]
   [[ "$output" == *"claude CLI not found"* ]]
   [[ "$output" == *"npm install -g @anthropic-ai/claude-code"* ]]
-}
-
-@test "PATH without claude: summary says NOT READY" {
-  run env -u FIREWORKS_API_KEY "PATH=$OFFLINE_PATH" "HOME=$FAKE_HOME" \
-    "FW_ENV_FILE=$NO_ENV_FILE" "$CHECK_ENV"
-  [ "$status" -ne 0 ]
   [[ "$output" == *"NOT READY"* ]]
 }
 
-@test "missing key: reports FIREWORKS_API_KEY fix" {
-  run env -u FIREWORKS_API_KEY "PATH=$OFFLINE_PATH" "HOME=$FAKE_HOME" \
-    "FW_ENV_FILE=$NO_ENV_FILE" "$CHECK_ENV"
+@test "PATH without nexus: reports the Nexus CLI fix" {
+  run_check_env
   [ "$status" -ne 0 ]
-  [[ "$output" == *"FIREWORKS_API_KEY is not set"* ]]
-  [[ "$output" == *"export FIREWORKS_API_KEY"* ]]
+  [[ "$output" == *"nexus CLI not found"* ]]
 }
 
-@test "auth override in user settings: prints a warning" {
+@test "PATH without jq: reports the jq fix" {
+  stub_nexus
+  rm "$SAFE_BIN/jq"
+  run_check_env
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"jq not found on PATH"* ]]
+}
+
+@test "signed in to Nexus: names the account" {
+  stub_nexus
+  run_check_env
+  [[ "$output" == *"signed in to Nexus as account acct-stub"* ]]
+}
+
+@test "not signed in to Nexus: fails with nexus login" {
+  stub_nexus '#!/usr/bin/env bash
+echo "{\"auth\":{\"signedIn\":false}}"'
+  run_check_env
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"not signed in to Nexus"* ]]
+  [[ "$output" == *"run: nexus login"* ]]
+}
+
+@test "expired Nexus key: fails with nexus login" {
+  stub_nexus '#!/usr/bin/env bash
+echo "{\"auth\":{\"signedIn\":true,\"accountId\":\"a\"},\"keyExpiresAt\":\"2001-01-01T00:00:00.000Z\"}"'
+  run_check_env
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"Nexus key has expired"* ]]
+}
+
+@test "Nexus key expiring within two days: warns" {
+  local soon
+  soon="$(jq -nr '(now + 3600) | todate')"
+  stub_nexus "#!/usr/bin/env bash
+echo '{\"auth\":{\"signedIn\":true,\"accountId\":\"a\"},\"keyExpiresAt\":\"${soon}\"}'"
+  run_check_env
+  [[ "$output" == *"Nexus key expires in 0 hour(s)"* ]]
+}
+
+@test "Nexus switched on globally: warns to run nexus claude off" {
+  stub_nexus
   mkdir -p "${FAKE_HOME}/.claude"
-  printf '{"env":{"ANTHROPIC_AUTH_TOKEN":"other"}}\n' >"${FAKE_HOME}/.claude/settings.json"
-  run env -u FIREWORKS_API_KEY "PATH=$OFFLINE_PATH" "HOME=$FAKE_HOME" \
-    "FW_ENV_FILE=$NO_ENV_FILE" "$CHECK_ENV"
-  [ "$status" -ne 0 ]
-  [[ "$output" == *"auth override found in"* ]]
-}
-
-@test "key from .env file: key check passes and names the source" {
-  printf 'FIREWORKS_API_KEY=fw_from_dotenv\n' >"${BATS_TEST_TMPDIR}/dotenv"
-  # A minimal PATH without claude and without curl, so neither the
-  # endpoint check nor the smoke test can reach the network.
-  local safe_bin="${BATS_TEST_TMPDIR}/safe-bin"
-  mkdir -p "$safe_bin"
-  local tool
-  for tool in bash env dirname grep; do
-    ln -sf "$(command -v "$tool")" "$safe_bin/$tool"
-  done
-  run env -u FIREWORKS_API_KEY "PATH=$safe_bin" "HOME=$FAKE_HOME" \
-    "FW_ENV_FILE=${BATS_TEST_TMPDIR}/dotenv" "$CHECK_ENV"
-  [ "$status" -ne 0 ]
-  [[ "$output" == *"FIREWORKS_API_KEY present via .env file"* ]]
-  [[ "$output" == *"curl not found"* ]]
-  [[ "$output" == *"claude CLI not found"* ]]
+  printf '{"env":{"ANTHROPIC_BASE_URL":"https://api.fireworks.ai/inference"}}\n' >"${FAKE_HOME}/.claude/settings.json"
+  run_check_env
+  [[ "$output" == *"override found in"* ]]
+  [[ "$output" == *"nexus claude off"* ]]
 }

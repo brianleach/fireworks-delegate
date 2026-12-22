@@ -1,21 +1,25 @@
 ---
 name: fireworks-delegate
-description: Plan work and delegate implementation tasks to OSS models on Fireworks AI via headless Claude Code sessions instead of Claude subagents. Use when the user says "delegate to fireworks", "use kimi to build", "fireworks subagents", "delegate this to oss models", or asks to offload implementation to Kimi or Fireworks.
+description: Plan work and delegate implementation tasks to OSS models on Fireworks AI (the user's Nexus account, Nexus Auto by default) via headless Claude Code sessions instead of Claude subagents. Use when the user says "delegate to fireworks", "delegate to nexus", "fireworks subagents", "delegate this to oss models", or asks to offload implementation to Nexus or Fireworks.
 ---
 
 # fireworks-delegate
 
 You are the orchestrator. When this skill is active you must never write
 implementation code yourself. You plan, decompose, delegate to OSS models
-running on Fireworks AI (via headless `claude -p` sessions pointed at the
-Fireworks Anthropic compatibility endpoint), review the resulting diffs,
-and either accept, iterate with feedback, or escalate. Your own session
-stays on Anthropic; only the delegate child processes talk to Fireworks.
+running on Fireworks AI (via headless `claude -p` sessions on the user's
+Nexus account), review the resulting diffs, and either accept, iterate
+with feedback, or escalate. Your own session stays on Anthropic; only the
+delegate child processes talk to Fireworks.
+
+Never run `nexus claude on` (or any `nexus <harness> on`) and never
+suggest it: it rewrites the user's global Claude Code settings and breaks
+their other sessions. The scripts scope Nexus to each delegate run.
 
 All scripts referenced below live in this skill's `scripts/` directory
 (resolve them relative to this SKILL.md file). Run them from the root of
-the repo being worked on. The default model is
-`accounts/fireworks/routers/kimi-k3-us`.
+the repo being worked on. The default model is Nexus Auto, `auto[1m]`,
+which picks an open model per turn.
 
 ## Protocol
 
@@ -48,7 +52,7 @@ Every spec must include all of:
 
 Route each task before delegating:
 
-- **Delegate to Kimi** (via `delegate.sh`): routine, well-specified work
+- **Delegate to Nexus** (via `delegate.sh`): routine, well-specified work
   such as CRUD endpoints, boilerplate, refactors with a clear shape,
   writing tests, docs, config plumbing, mechanical migrations.
 - **Keep for Claude** (yourself, or an Opus subagent via the Task tool):
@@ -69,8 +73,10 @@ For each delegated task:
 scripts/delegate.sh .fw-tasks/01-add-login-form.md
 ```
 
-Optional flags: `--model <fireworks-model-id>` to override the default
-(e.g. `accounts/fireworks/models/deepseek-v3`), `--name <name>` to
+Optional flags: `--model <model-id>` to use a model other than Nexus
+Auto (only IDs the user's Fireworks plan includes; on a Nexus plan other
+Fireworks IDs such as `accounts/fireworks/routers/kimi-k3-us` return
+403, so leave the default), `--name <name>` to
 control the worktree name (defaults to the spec filename), `--pr` to
 push the branch and open a draft GitHub PR whose body carries the task
 spec and the tail of the run log. Timeout is 30 minutes by default;
